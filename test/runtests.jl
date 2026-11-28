@@ -1486,6 +1486,82 @@ end
             @test co2_mass(states[end]) ≈ injected rtol = 1e-3
         end
 
+        @testset "CNV pore-volume floor and relaxed CNV" begin
+            # setup_co2lab_simulator stores the floor (a fraction of the median
+            # block pore volume) with the domain; CNV divides by at least it, MB
+            # by the actual pore volume
+            model = setup_co2lab_model(domain; wells = [inj], fluid = fluid)
+            state0 = setup_co2lab_state(model; pressure = p0)
+            f_off = setup_reservoir_forces(model, control = Dict(:inj => DisabledControl()))
+            case = JutulCase(model, [10.0day], [f_off]; state0 = state0,
+                             parameters = setup_parameters(model))
+            sim, _ = setup_co2lab_simulator(case; info_level = -1, cnv_pore_volume_floor = 2.0)
+            d = model[:Reservoir].data_domain
+            pv = JutulDarcy.pore_volume(d)
+            @test all(==(2.0 * median(pv)), d[:cnv_pore_volume_floor])
+
+            # a residual in one block: with the floor at twice its pore volume
+            # (here all blocks alike) CNV halves, MB is unchanged
+            rm, rs = model[:Reservoir], sim.storage[:Reservoir]
+            Jutul.update_secondary_variables!(rs, rm)   # pore volume, shrinkage
+            eq, eq_s = rm.equations[:mass_conservation], rs.equations[:mass_conservation]
+            r = zeros(2, nx); r[:, 5] .= (1e-3, 2e-3)
+            crit(m) = Jutul.convergence_criterion(m, rs, eq, eq_s, r; dt = 10day)
+            c_floor = crit(rm)
+            JutulCO2Lab._set_cnv_pore_volume_floor!(d, 0.0)   # floor off again
+            @test all(iszero, d[:cnv_pore_volume_floor])
+            c_plain = crit(rm)
+            # (the state's pore volume includes rock compressibility, so the
+            # factor is the floor over block 5's pore volume, about 2)
+            Φ5 = Jutul.value(rs.state.FluidVolume[5])
+            @test collect(c_floor.CNV.errors) ≈
+                  collect(c_plain.CNV.errors) .* (Φ5 / (2.0 * median(pv)))
+            @test 1.9 < 2.0 * median(pv) / Φ5 < 2.1
+            @test collect(c_floor.MB.errors) ≈ collect(c_plain.MB.errors)
+            @test_throws ArgumentError JutulCO2Lab._set_cnv_pore_volume_floor!(d, -1.0)
+
+            # OPM's relaxed CNV: one violating block of 20 equal ones holds 5 %
+            # of the pore volume; with max_pv_fraction 0.1 all are held to the
+            # relaxed tolerance (CNV reported scaled by strict/relaxed), with
+            # 0.01 not; MB unchanged; nothing turns it off again
+            r[:, 5] .= (10.0, 20.0)
+            c_strict = crit(rm)
+            @test maximum(c_strict.CNV.errors) > 1e-3   # the block violates
+            JutulCO2Lab._set_cnv_relaxed!(d, (tol = 1.0, max_pv_fraction = 0.1), 1e-3)
+            c_relax = crit(rm)
+            @test collect(c_relax.CNV.errors) ≈ collect(c_strict.CNV.errors) .* 1e-3
+            @test collect(c_relax.MB.errors) == collect(c_strict.MB.errors)
+            JutulCO2Lab._set_cnv_relaxed!(d, (tol = 1.0, max_pv_fraction = 0.01), 1e-3)
+            @test collect(crit(rm).CNV.errors) == collect(c_strict.CNV.errors)
+            JutulCO2Lab._set_cnv_relaxed!(d, nothing, 1e-3)
+            @test all(iszero, d[:cnv_relaxed_pv_fraction])
+            @test collect(crit(rm).CNV.errors) == collect(c_strict.CNV.errors)
+            @test_throws ArgumentError JutulCO2Lab._set_cnv_relaxed!(
+                d, (tol = 1e-4, max_pv_fraction = 0.01), 1e-3)
+            @test_throws ArgumentError JutulCO2Lab._set_cnv_relaxed!(
+                d, (tol = 1.0, max_pv_fraction = 2.0), 1e-3)
+
+            # a run with a floor below every block's pore volume and the relaxed
+            # CNV (no block small enough to matter here): as without
+            model_f, states_f = run()
+            states_p = let
+                m = setup_co2lab_model(domain; wells = [inj], fluid = fluid)
+                st0 = setup_co2lab_state(m; pressure = p0)
+                on = InjectorControl(TotalRateTarget(q_in), [0.0, 1.0], density = rho_co2)
+                fon = setup_reservoir_forces(m, control = Dict(:inj => on))
+                foff = setup_reservoir_forces(m, control = Dict(:inj => DisabledControl()))
+                c = JutulCase(m, dt, vcat(fill(fon, n_on), fill(foff, n_off)); state0 = st0,
+                              parameters = setup_parameters(m))
+                s2, cfg2 = setup_co2lab_simulator(c; info_level = -1,
+                                                  cnv_pore_volume_floor = 0.5,
+                                                  cnv_relaxed = (tol = 1.0,
+                                                                 max_pv_fraction = 0.01))
+                simulate_reservoir(c; simulator = s2, config = cfg2).states
+            end
+            @test states_p[end][:sG] ≈ states_f[end][:sG]
+            @test co2_mass(states_p[end]) ≈ injected rtol = 1e-3
+        end
+
         @testset "vertical-model interface" begin
             # the sharp interface reads no densities; a model through the generic
             # path does, and a stand-in with the same formulas gives the same run

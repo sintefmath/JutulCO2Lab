@@ -926,10 +926,48 @@ function Jutul.convergence_criterion(model::Jutul.SimulationModel{D, S}, storage
 
     b = val(storage.state.ShrinkageFactors)
     rhoS = reference_densities(model.system)
-    # black-oil's CNV and MB measures, for two phases
+    # black-oil's CNV and MB measures, for two phases; CNV against at least
+    # the floor's pore volume, if one is set (setup_co2lab_simulator), MB
+    # against the actual one
     cnv, mb = JutulDarcy.cnv_mb_errors_bo(r, Φ, b, dt, rhoS, Val(2))
+    d = model.data_domain
+    Φcnv = Φ
+    if haskey(d, :cnv_pore_volume_floor)
+        floor = first(d[:cnv_pore_volume_floor])
+        if floor > 0
+            Φcnv = max.(Φ, floor)
+            cnv = first(JutulDarcy.cnv_mb_errors_bo(r, Φcnv, b, dt, rhoS, Val(2)))
+        end
+    end
+    # OPM Flow's relaxed CNV (setup_co2lab_simulator): reported scaled to the
+    # strict tolerance, so that the strict check passes the relaxed one
+    if haskey(d, :cnv_relaxed_pv_fraction) && first(d[:cnv_relaxed_pv_fraction]) > 0
+        cnv = _relaxed_cnv(cnv, r, Φcnv, Φ, b, dt, rhoS, first(d[:cnv_strict_tol]),
+                           first(d[:cnv_relaxed_tol]), first(d[:cnv_relaxed_pv_fraction]))
+    end
     names = JutulDarcy.phase_names(model.system)
     return (CNV = (errors = cnv, names = names), MB = (errors = mb, names = names))
+end
+
+# OPM Flow's relaxed CNV: if the blocks whose CNV exceeds the strict tolerance
+# `tol` (in any phase) hold at most the fraction `f` of the pore volume, every
+# block is held to the relaxed tolerance `tolr` instead; returned as the
+# per-phase CNV scaled by tol/tolr, so that the strict check stays the one
+# applied. `Φcnv` the pore volumes CNV divides by (floored or not), `Φ` the
+# actual ones (for the fraction).
+function _relaxed_cnv(cnv, r, Φcnv, Φ, b, dt, rhoS, tol, tolr, f)
+    n = length(Φ)
+    B = ntuple(ph -> sum(x -> inv(_plain(x)), Jutul.matrix_row_view(b, ph)) / n, 2)
+    pv_violating, pv_total = 0.0, 0.0
+    for i in 1:n
+        φ = _plain(Φ[i])
+        pv_total += φ
+        c = max(B[1] * dt * abs(_plain(r[1, i])) / (rhoS[1] * _plain(Φcnv[i])),
+                B[2] * dt * abs(_plain(r[2, i])) / (rhoS[2] * _plain(Φcnv[i])))
+        c > tol && (pv_violating += φ)
+    end
+    pv_violating <= f * pv_total || return cnv
+    return map(e -> e * tol / tolr, cnv)
 end
 
 # -------------------------- Model, state, simulator ---------------------------
@@ -1292,6 +1330,15 @@ extra equations when the model has them.
   co2lab's default `nonlinearTolerance` is 1e-6 on it).
 - `precond`: the preconditioner, as for `setup_reservoir_simulator`; default
   `:cpr` (see Notes).
+- `cnv_pore_volume_floor`: a floor on the pore volume the CNV criterion
+  divides each block's residual by, as a fraction of the median block pore
+  volume; default 0 (off). Blocks of tiny pore volume (thin fine cells or
+  VE columns) then have to be accurate in absolute rather than relative
+  terms; the mass-balance criterion (MB) keeps the actual pore volumes.
+- `cnv_relaxed`: OPM Flow's relaxed CNV, `(tol = 1.0, max_pv_fraction =
+  0.03)` (OPM's defaults): if the blocks violating the CNV tolerance hold at
+  most `max_pv_fraction` of the pore volume, all blocks are held to `tol`
+  instead; default `nothing` (off). MB is unaffected.
 - `kwarg...`: passed on to `setup_reservoir_simulator`.
 
 # Returns
@@ -1307,13 +1354,54 @@ the model has those equations.
   ("Jacobian alignment failed") when the reservoir has more unknowns per cell
   than the wells, as with co2lab's hysteresis or dissolution, so `:cpr` is
   the default here.
+- The CNV floor exists for hybrid grids with very thin fine cells (a few
+  centimetres) between VE columns: there a negligible flux mismatch is a
+  large residual per pore volume, and Newton iterates long on it after the
+  mass balance has converged. It is stored with the model's domain
+  (`:cnv_pore_volume_floor`, the floor in m³ for every block). The relaxed
+  CNV is the more targeted remedy: only while the violating blocks are few
+  (by pore volume) are they allowed the looser tolerance.
 """
 function setup_co2lab_simulator(case; dissolved_co2_tolerance = 1e-6,
-                                hysteresis_tolerance = 1e-6, precond = :cpr, kwarg...)
+                                hysteresis_tolerance = 1e-6, precond = :cpr,
+                                cnv_pore_volume_floor = 0.0, cnv_relaxed = nothing,
+                                kwarg...)
     sim, cfg = setup_reservoir_simulator(case; precond, kwarg...)
 
     eqs, tol = case.model[:Reservoir].equations, cfg[:tolerances][:Reservoir]
     haskey(eqs, :dissolved_co2) && (tol[:dissolved_co2] = dissolved_co2_tolerance)
     haskey(eqs, :hysteresis) && (tol[:hysteresis] = hysteresis_tolerance)
+    d = case.model[:Reservoir].data_domain
+    _set_cnv_pore_volume_floor!(d, cnv_pore_volume_floor)
+    _set_cnv_relaxed!(d, cnv_relaxed, tol[:mass_conservation].CNV)
     return (sim, cfg)
+end
+
+# The relaxed CNV's settings into the domain (`nothing`: off, removing
+# settings made before), with the strict tolerance `strict` they scale to
+function _set_cnv_relaxed!(d, relaxed, strict)
+    if isnothing(relaxed)
+        haskey(d, :cnv_relaxed_pv_fraction) || return d
+        f, tolr = 0.0, 1.0
+    else
+        f, tolr = Float64(relaxed.max_pv_fraction), Float64(relaxed.tol)
+        0 <= f <= 1 || throw(ArgumentError("max_pv_fraction must be in [0, 1], got $f"))
+        tolr >= strict ||
+            throw(ArgumentError("the relaxed CNV tolerance $tolr is below the strict $strict"))
+    end
+    n = length(JutulDarcy.pore_volume(d))
+    d[:cnv_relaxed_pv_fraction] = fill(f, n)
+    d[:cnv_relaxed_tol] = fill(tolr, n)
+    d[:cnv_strict_tol] = fill(Float64(strict), n)
+    return d
+end
+
+# The CNV floor (fraction `f` of the median block pore volume) into the
+# domain, as m³ per block; 0 removes a floor set before
+function _set_cnv_pore_volume_floor!(d, f)
+    f >= 0 || throw(ArgumentError("cnv_pore_volume_floor must be ≥ 0, got $f"))
+    f == 0 && !haskey(d, :cnv_pore_volume_floor) && return d
+    pv = JutulDarcy.pore_volume(d)
+    d[:cnv_pore_volume_floor] = fill(f * Statistics.median(pv), length(pv))
+    return d
 end
